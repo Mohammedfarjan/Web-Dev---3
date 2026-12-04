@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Secure Connect Platform</title>
+<style>
+  :root { --bg:#f5f7fb; --card:#fff; --text:#1c2733; --muted:#6b7a8c; --accent:#2f5d9e; --border:#dbe2ec; --ok:#1e8e5a; --err:#c0392b; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#14181f; --card:#1d232d; --text:#e6ebf2; --muted:#90a0b3; --accent:#6fa3e8; --border:#2c3542; } }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:14px 20px; background:var(--accent); color:#fff; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+  header h1 { margin:0; font-size:18px; }
+  main { max-width:1100px; margin:18px auto; padding:0 14px; display:grid; gap:16px; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); }
+  section { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; }
+  h2 { margin:0 0 10px; font-size:15px; }
+  input,textarea,button { font:inherit; padding:8px; margin:3px 0; border-radius:6px; border:1px solid var(--border); background:var(--bg); color:var(--text); width:100%; }
+  button { background:var(--accent); color:#fff; border:none; cursor:pointer; }
+  button.secondary { background:transparent; color:var(--accent); border:1px solid var(--accent); }
+  .row { display:flex; gap:6px; } .row > * { flex:1; }
+  .msg { font-size:13px; color:var(--muted); min-height:18px; } .ok { color:var(--ok); } .bad { color:var(--err); }
+  #chatLog { height:220px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; padding:8px; background:var(--bg); font-size:14px; }
+  #chatLog div { margin:2px 0; } .sys { color:var(--muted); font-style:italic; } .priv { color:var(--accent); }
+  .note { border:1px solid var(--border); border-radius:6px; padding:8px; margin:6px 0; }
+  .note small { color:var(--muted); } .note button { width:auto; padding:3px 8px; margin-right:4px; font-size:12px; }
+  pre { margin:0; font-size:12px; max-height:140px; overflow:auto; background:var(--bg); padding:8px; border-radius:6px; }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Secure Connect &amp; Communication Platform</h1>
+  <div id="who">Not logged in</div>
+</header>
+
+<main>
+  <!-- AUTH -->
+  <section id="authBox">
+    <h2>1. Signup / Login</h2>
+    <input id="username" placeholder="Username (signup only)">
+    <input id="email" type="email" placeholder="Email">
+    <input id="password" type="password" placeholder="Password (min 6)">
+    <input id="adminKey" placeholder="Admin key (optional, signup only)">
+    <div class="row"><button onclick="signup()">Sign up</button><button onclick="login()">Log in</button></div>
+    <div class="row"><button class="secondary" onclick="logout()">Log out</button><button class="secondary" onclick="whoAmI()">GET /me</button></div>
+    <div id="authMsg" class="msg"></div>
+    <pre id="authOut">Responses appear here...</pre>
+  </section>
+
+  <!-- NOTES -->
+  <section>
+    <h2>2. My Notes (protected API)</h2>
+    <input id="noteTitle" placeholder="Title">
+    <textarea id="noteContent" rows="2" placeholder="Content"></textarea>
+    <div class="row"><button onclick="saveNote()" id="saveBtn">Add note</button><button class="secondary" onclick="resetNoteForm()">Clear</button></div>
+    <button class="secondary" onclick="tryNoWithoutToken()">Test: call API without token</button>
+    <div id="notesMsg" class="msg"></div>
+    <div id="notesList"></div>
+  </section>
+
+  <!-- CHAT -->
+  <section>
+    <h2>3. Real-time Chat (Socket.IO)</h2>
+    <div class="row"><input id="room" value="general"><button onclick="joinRoom()">Join room</button></div>
+    <div id="chatLog"></div>
+    <div id="typing" class="msg"></div>
+    <input id="chatText" placeholder="Type a message... (Enter to send)">
+    <div class="row"><input id="pmTo" placeholder="Private: username"><button class="secondary" onclick="sendPrivate()">Send private</button></div>
+    <button class="secondary hidden" id="announceBtn" onclick="announce()">Admin: announce to everyone</button>
+    <div id="online" class="msg">Online: -</div>
+  </section>
+</main>
+
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem('token') || '';
+let me = JSON.parse(sessionStorage.getItem('me') || 'null');
+let socket = null, editingId = null, currentRoom = 'general', typingTimer = null;
+
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const show = (el, text, ok) => { el.textContent = text; el.className = 'msg ' + (ok === undefined ? '' : ok ? 'ok' : 'bad'); };
+
+async function api(path, method = 'GET', body) {
+  const res = await fetch('/api' + path, {
+    method,
+    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: 'Bearer ' + token } : {}) },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  return { status: res.status, ok: res.ok, data };
+}
+const dump = (r) => { $('authOut').textContent = `HTTP ${r.status}\n` + JSON.stringify(r.data, null, 2); };
+
+/* ---------- auth ---------- */
+async function signup() {
+  const r = await api('/auth/signup', 'POST', { username: $('username').value, email: $('email').value, password: $('password').value, adminKey: $('adminKey').value || undefined });
+  dump(r); show($('authMsg'), r.ok ? 'Signup OK - now log in' : (r.data.error || (r.data.errors || []).join(', ')), r.ok);
+}
+async function login() {
+  const r = await api('/auth/login', 'POST', { email: $('email').value, password: $('password').value });
+  dump(r);
+  if (r.ok) { token = r.data.token; me = r.data.user; sessionStorage.setItem('token', token); sessionStorage.setItem('me', JSON.stringify(me)); afterLogin(); }
+  show($('authMsg'), r.ok ? 'Logged in' : r.data.error, r.ok);
+}
+async function whoAmI() { dump(await api('/auth/me')); }
+async function logout() {
+  if (token) dump(await api('/auth/logout', 'POST'));
+  token = ''; me = null; sessionStorage.clear();
+  if (socket) { socket.disconnect(); socket = null; }
+  $('who').textContent = 'Not logged in'; $('notesList').innerHTML = ''; $('announceBtn').classList.add('hidden');
+  show($('authMsg'), 'Logged out', true);
+}
+function afterLogin() {
+  $('who').textContent = `${me.username} (${me.role})`;
+  $('announceBtn').classList.toggle('hidden', me.role !== 'admin');
+  loadNotes(); connectSocket();
+}
+
+/* ---------- notes ---------- */
+async function loadNotes() {
+  const r = await api('/notes');
+  if (!r.ok) return show($('notesMsg'), r.data.error, false);
+  $('notesList').innerHTML = r.data.notes.map((n) => `<div class="note"><b>${esc(n.title)}</b><br>${esc(n.content)}<br>
+    <small>${new Date(n.createdAt).toLocaleString()}</small><br>
+    <button onclick="editNote('${n.id}')">Edit</button><button onclick="delNote('${n.id}')">Delete</button></div>`).join('') || '<div class="msg">No notes yet</div>';
+  window._notes = r.data.notes;
+}
+async function saveNote() {
+  const body = { title: $('noteTitle').value, content: $('noteContent').value };
+  const r = editingId ? await api('/notes/' + editingId, 'PUT', body) : await api('/notes', 'POST', body);
+  show($('notesMsg'), r.ok ? (editingId ? 'Note updated' : 'Note created') : (r.data.error || (r.data.errors || []).join(', ')), r.ok);
+  if (r.ok) { resetNoteForm(); loadNotes(); }
+}
+function editNote(id) { const n = window._notes.find((x) => x.id === id); editingId = id; $('noteTitle').value = n.title; $('noteContent').value = n.content; $('saveBtn').textContent = 'Update note'; }
+function resetNoteForm() { editingId = null; $('noteTitle').value = ''; $('noteContent').value = ''; $('saveBtn').textContent = 'Add note'; }
+async function delNote(id) { const r = await api('/notes/' + id, 'DELETE'); show($('notesMsg'), r.data.message || r.data.error, r.ok); loadNotes(); }
+async function tryNoWithoutToken() {
+  const res = await fetch('/api/notes'); const data = await res.json();
+  show($('notesMsg'), `No token -> HTTP ${res.status}: ${data.error}`, false);
+}
+
+/* ---------- chat ---------- */
+function line(html, cls = '') { const d = document.createElement('div'); d.className = cls; d.innerHTML = html; $('chatLog').appendChild(d); $('chatLog').scrollTop = 1e9; }
+const msgHtml = (m) => `<b>${esc(m.username)}</b>: ${esc(m.text)} <small class="sys">${new Date(m.createdAt).toLocaleTimeString()}</small>`;
+
+function connectSocket() {
+  if (socket) socket.disconnect();
+  socket = io({ auth: { token } });
+  socket.on('connect', () => { line('Connected to server', 'sys'); joinRoom(); });
+  socket.on('connect_error', (e) => line('Connection refused: ' + esc(e.message), 'sys'));
+  socket.on('chat:history', ({ messages }) => messages.forEach((m) => line(msgHtml(m))));
+  socket.on('chat:message', (m) => line(msgHtml(m)));
+  socket.on('chat:system', (m) => line(esc(m.text), 'sys'));
+  socket.on('chat:private', (m) => line(`[private] <b>${esc(m.from)}</b> to <b>${esc(m.to)}</b>: ${esc(m.text)}`, 'priv'));
+  socket.on('chat:typing', ({ username, typing }) => { $('typing').textContent = typing ? username + ' is typing...' : ''; });
+  socket.on('users:online', (list) => { $('online').textContent = 'Online: ' + list.map((u) => u.username).join(', '); });
+}
+function joinRoom() {
+  if (!socket) return;
+  currentRoom = $('room').value.trim() || 'general'; $('chatLog').innerHTML = '';
+  socket.emit('chat:join', currentRoom, (a) => line(a.ok ? 'Joined room: ' + esc(a.room) : esc(a.error), 'sys'));
+}
+$('chatText').addEventListener('keydown', (e) => {
+  if (!socket) return;
+  if (e.key === 'Enter' && $('chatText').value.trim()) {
+    socket.emit('chat:message', { room: currentRoom, text: $('chatText').value }, (a) => { if (!a.ok) line(esc(a.error), 'sys'); });
+    socket.emit('chat:typing', { room: currentRoom, typing: false }); $('chatText').value = '';
+  } else {
+    socket.emit('chat:typing', { room: currentRoom, typing: true });
+    clearTimeout(typingTimer); typingTimer = setTimeout(() => socket.emit('chat:typing', { room: currentRoom, typing: false }), 1200);
+  }
+});
+function sendPrivate() { if (socket) socket.emit('chat:private', { to: $('pmTo').value, text: $('chatText').value }, (a) => { if (!a.ok) line(esc(a.error), 'sys'); else $('chatText').value = ''; }); }
+function announce() { const t = prompt('Announcement text'); if (t && socket) socket.emit('admin:announce', t, (a) => { if (!a.ok) line(esc(a.error), 'sys'); }); }
+
+if (token && me) afterLogin();
+</script>
+</body>
+</html>
